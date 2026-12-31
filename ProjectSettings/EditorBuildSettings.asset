@@ -6,6 +6,12 @@ EditorBuildSettings:
   serializedVersion: 2
   m_Scenes:
   - enabled: 1
+    path: Assets/Scenes/MainMenu.unity
+    guid: 21913abcc8a42ac489e9d3389c65af59
+  - enabled: 1
+    path: Assets/Scenes/TrashCircuit.unity
+    guid: 95e5d6d663d612542a34d45850f10425
+  - enabled: 1
     path: Assets/Scenes/Playground.unity
     guid: 2aee64cf7961cbb45a90e9e9a08af591
   m_configObjects: {}
