@@ -67,14 +67,15 @@ public class KartController : MonoBehaviour
         steer = 0f;
         bool reset = false;
 
-        Gamepad pad = Gamepad.current;
-        if (pad != null)
+        // Listen to every connected controller and use the strongest input.
+        foreach (Gamepad pad in Gamepad.all)
         {
             // Both triggers read 0 to 1, so a half pull gives half the power.
-            gas = pad.rightTrigger.ReadValue();
-            brake = pad.leftTrigger.ReadValue();
-            steer = pad.leftStick.x.ReadValue();
-            reset = pad.buttonNorth.wasPressedThisFrame;
+            gas = Mathf.Max(gas, pad.rightTrigger.ReadValue());
+            brake = Mathf.Max(brake, pad.leftTrigger.ReadValue());
+            float stick = pad.leftStick.x.ReadValue();
+            if (Mathf.Abs(stick) > Mathf.Abs(steer)) steer = stick;
+            reset |= pad.buttonNorth.wasPressedThisFrame;
         }
 
         Keyboard keys = Keyboard.current;
