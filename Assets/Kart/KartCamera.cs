@@ -19,6 +19,8 @@ public class KartCamera : MonoBehaviour
     public float returnTime = 0.25f;
 
     CinemachineTransposer follow;
+    KartController kart;
+    Transform cameraUp;
     Vector3 normalOffset;
     float yaw;
     float tilt;
@@ -38,10 +40,19 @@ public class KartCamera : MonoBehaviour
         }
         follow.m_YawDamping = followLag;
         normalOffset = follow.m_FollowOffset;
+
+        // On antigravity roads the camera rolls over with the kart.
+        kart = GetComponent<KartController>();
+        cameraUp = new GameObject("Camera Up").transform;
+        var brain = FindObjectOfType<CinemachineBrain>();
+        if (brain != null) brain.m_WorldUpOverride = cameraUp;
     }
 
     void Update()
     {
+        Vector3 up = Vector3.Slerp(cameraUp.up, kart.Up, 1f - Mathf.Exp(-9f * Time.deltaTime));
+        cameraUp.rotation = Quaternion.FromToRotation(cameraUp.up, up) * cameraUp.rotation;
+
         Vector2 stick = Vector2.zero;
         bool lookBack = Keyboard.current != null && Keyboard.current.cKey.isPressed;
         foreach (Gamepad pad in Gamepad.all)
