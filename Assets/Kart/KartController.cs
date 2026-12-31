@@ -2,8 +2,9 @@ using UnityEngine;
 using UnityEngine.InputSystem;
 
 // Drives the kart.
-// Controller: right trigger = gas, left trigger = brake/reverse, left stick = steer, Y = reset.
-// Keyboard: W/S or up/down, A/D or left/right, R = reset.
+// Controller: right trigger = gas, left trigger = brake/reverse, left stick = steer,
+//             hold RB while steering = drift, Y = reset.
+// Keyboard: W/S or up/down, A/D or left/right, Space = drift, R = reset.
 [RequireComponent(typeof(Rigidbody))]
 public class KartController : MonoBehaviour
 {
@@ -14,20 +15,46 @@ public class KartController : MonoBehaviour
     public float brakePower = 30f;
     public float coastSlowdown = 6f;
 
-    [Header("Steering")]
-    public float turnSpeed = 120f;
-    [Range(0f, 1f)] public float topSpeedSteering = 0.6f;
-    public float sideGrip = 8f;
+    [Header("Steering (degrees per second)")]
+    public float turnSpeed = 145f;
+    [Range(0f, 1f)] public float topSpeedSteering = 0.65f;
+    public float airTurnSpeed = 60f;
+    public float airLevelling = 5f;
+    public float sideGrip = 14f;
+
+    [Header("Drift")]
+    public float minDriftSpeed = 8f;
+    public float driftTurnWide = 40f;
+    public float driftTurnTight = 135f;
+    public float driftGrip = 9f;
+
+    [Header("Drift boost (one entry per spark colour)")]
+    public float[] boostChargeTimes = { 0.8f, 1.8f, 3f };
+    public float[] boostDurations = { 0.6f, 1.1f, 1.8f };
+    public float boostSpeed = 25f;
+    public float boostAcceleration = 45f;
 
     [Header("Visuals")]
+    public Transform visuals;
     public Transform[] steeringWheels;
     public Transform[] rollingWheels;
-    public Transform bean;
+    public Transform driver;
+    public Transform handWheel;
     public float wheelRadius = 0.25f;
     public float maxWheelAngle = 25f;
-    public float beanLean = 15f;
+    public float driverLean = 15f;
+    public float handWheelTurn = 80f;
+    public float driftAngle = 18f;
+    public float hopHeight = 0.25f;
 
     const float GroundedGrace = 0.1f;
+    const float HopTime = 0.25f;
+
+    // For effects: 0 = not charged yet, then 1 to 3.
+    public int DriftLevel { get; private set; }
+    public bool IsDrifting => driftDirection != 0f;
+    public bool IsBoosting => boostTimeLeft > 0f;
+    public bool IsGrounded => Time.time - lastGroundedTime <= GroundedGrace;
 
     Rigidbody body;
     Vector3 startPosition;
@@ -38,7 +65,16 @@ public class KartController : MonoBehaviour
     float gas;
     float brake;
     float steer;
+    bool driftHeld;
+
+    float turnInput;
+    float driftDirection; // -1 = left, 1 = right, 0 = not drifting
+    float driftCharge;
+    float boostTimeLeft;
+    float hopTimeLeft;
+
     float smoothSteer;
+    float smoothDrift;
 
     void Awake()
     {
@@ -65,6 +101,7 @@ public class KartController : MonoBehaviour
         gas = 0f;
         brake = 0f;
         steer = 0f;
+        bool drift = false;
         bool reset = false;
 
         // Listen to every connected controller and use the strongest input.
@@ -75,6 +112,7 @@ public class KartController : MonoBehaviour
             brake = Mathf.Max(brake, pad.leftTrigger.ReadValue());
             float stick = pad.leftStick.x.ReadValue();
             if (Mathf.Abs(stick) > Mathf.Abs(steer)) steer = stick;
+            drift |= pad.rightShoulder.isPressed;
             reset |= pad.buttonNorth.wasPressedThisFrame;
         }
 
@@ -85,10 +123,17 @@ public class KartController : MonoBehaviour
             if (keys.sKey.isPressed || keys.downArrowKey.isPressed) brake = 1f;
             if (keys.aKey.isPressed || keys.leftArrowKey.isPressed) steer -= 1f;
             if (keys.dKey.isPressed || keys.rightArrowKey.isPressed) steer += 1f;
+            drift |= keys.spaceKey.isPressed;
             reset |= keys.rKey.wasPressedThisFrame;
         }
 
         steer = Mathf.Clamp(steer, -1f, 1f);
+
+        if (drift && !driftHeld && IsGrounded)
+        {
+            hopTimeLeft = HopTime;
+        }
+        driftHeld = drift;
 
         if (reset)
         {
@@ -98,9 +143,17 @@ public class KartController : MonoBehaviour
 
     void FixedUpdate()
     {
-        if (Time.time - lastGroundedTime > GroundedGrace)
+        float dt = Time.fixedDeltaTime;
+        turnInput = Mathf.MoveTowards(turnInput, steer, 8f * dt);
+        boostTimeLeft = Mathf.Max(0f, boostTimeLeft - dt);
+
+        if (!IsGrounded)
         {
-            return; // In the air: let physics carry the kart.
+            // In the air: physics carries the kart, with a little steering.
+            if (!driftHeld) EndDrift(true);
+            SetTurn(turnInput * airTurnSpeed);
+            LevelOut(dt);
+            return;
         }
 
         Vector3 forward = Vector3.ProjectOnPlane(transform.forward, groundNormal).normalized;
@@ -111,25 +164,116 @@ public class KartController : MonoBehaviour
         float sideSpeed = Vector3.Dot(velocity, right);
         float upSpeed = Vector3.Dot(velocity, groundNormal);
 
-        speed = NextSpeed(speed);
-        sideSpeed *= Mathf.Exp(-sideGrip * Time.fixedDeltaTime);
-        body.velocity = forward * speed + right * sideSpeed + groundNormal * upSpeed;
+        UpdateDrift(speed, dt);
+
+        // Tyre grip turns sideways sliding back into forward speed, so corners don't slow you down.
+        float gripped = sideSpeed * Mathf.Exp(-(IsDrifting ? driftGrip : sideGrip) * dt);
+        if (speed > Mathf.Abs(sideSpeed))
+        {
+            speed = Mathf.Sqrt(speed * speed + sideSpeed * sideSpeed - gripped * gripped);
+        }
+
+        speed = NextSpeed(speed, dt);
+        body.velocity = forward * speed + right * gripped + groundNormal * upSpeed;
+        SetTurn(TurnRate(speed));
+    }
+
+    float TurnRate(float speed)
+    {
+        if (IsDrifting)
+        {
+            // Stick into the slide tightens it, stick away widens it.
+            float into = (turnInput * driftDirection + 1f) / 2f;
+            return driftDirection * Mathf.Lerp(driftTurnWide, driftTurnTight, into);
+        }
 
         // No turning on the spot, and steering flips when reversing, like a real kart.
         float rolling = Mathf.Clamp(speed / 4f, -1f, 1f);
         float highSpeed = Mathf.Lerp(1f, topSpeedSteering, Mathf.Abs(speed) / maxSpeed);
-        float yaw = steer * turnSpeed * Mathf.Deg2Rad * rolling * highSpeed;
-        Vector3 spin = Vector3.ProjectOnPlane(body.angularVelocity, transform.up);
-        body.angularVelocity = spin + transform.up * yaw;
+        return turnInput * turnSpeed * rolling * highSpeed;
     }
 
-    float NextSpeed(float speed)
+    void SetTurn(float degreesPerSecond)
+    {
+        Vector3 tilt = Vector3.ProjectOnPlane(body.angularVelocity, transform.up);
+        body.angularVelocity = tilt + transform.up * (degreesPerSecond * Mathf.Deg2Rad);
+    }
+
+    // Turns the wheels back towards the ground, so jumps land well and a flipped kart rights itself.
+    void LevelOut(float dt)
+    {
+        Vector3 up = transform.up;
+        Vector3 axis = Vector3.Cross(up, Vector3.up);
+        if (up.y < 0f)
+        {
+            // Past sideways: keep full strength, and pick a side when exactly upside down.
+            axis = axis.sqrMagnitude > 0.0001f ? axis.normalized : transform.forward;
+        }
+
+        Vector3 turn = Vector3.Project(body.angularVelocity, up);
+        Vector3 tilt = body.angularVelocity - turn;
+        body.angularVelocity = turn + Vector3.Lerp(tilt, axis * airLevelling, 1f - Mathf.Exp(-8f * dt));
+    }
+
+    void UpdateDrift(float speed, float dt)
+    {
+        if (!IsDrifting)
+        {
+            if (driftHeld && speed > minDriftSpeed && Mathf.Abs(steer) > 0.3f)
+            {
+                driftDirection = Mathf.Sign(steer);
+                driftCharge = 0f;
+                DriftLevel = 0;
+            }
+            return;
+        }
+
+        if (speed < minDriftSpeed * 0.6f)
+        {
+            EndDrift(false); // Hit something or braked: the charge is lost.
+            return;
+        }
+
+        if (!driftHeld)
+        {
+            EndDrift(true);
+            return;
+        }
+
+        // Tight drifts charge faster than lazy ones.
+        float into = (turnInput * driftDirection + 1f) / 2f;
+        driftCharge += dt * Mathf.Lerp(0.5f, 1.2f, into);
+
+        DriftLevel = 0;
+        while (DriftLevel < boostChargeTimes.Length && driftCharge >= boostChargeTimes[DriftLevel])
+        {
+            DriftLevel++;
+        }
+    }
+
+    void EndDrift(bool withBoost)
+    {
+        if (withBoost && IsDrifting && DriftLevel > 0)
+        {
+            boostTimeLeft = Mathf.Max(boostTimeLeft, boostDurations[DriftLevel - 1]);
+        }
+        driftDirection = 0f;
+        driftCharge = 0f;
+        DriftLevel = 0;
+    }
+
+    float NextSpeed(float speed, float dt)
     {
         float drive = gas - brake;
         float target = 0f;
         float rate = coastSlowdown;
 
-        if (drive > 0.01f)
+        if (IsBoosting && brake < 0.1f)
+        {
+            target = boostSpeed;
+            rate = boostAcceleration;
+        }
+        else if (drive > 0.01f)
         {
             target = maxSpeed * drive;
             if (speed < 0f) rate = brakePower;
@@ -148,7 +292,7 @@ public class KartController : MonoBehaviour
             }
         }
 
-        return Mathf.MoveTowards(speed, target, rate * Time.fixedDeltaTime);
+        return Mathf.MoveTowards(speed, target, rate * dt);
     }
 
     void OnCollisionStay(Collision collision)
@@ -168,6 +312,9 @@ public class KartController : MonoBehaviour
 
     void ResetKart()
     {
+        EndDrift(false);
+        boostTimeLeft = 0f;
+        turnInput = 0f;
         body.velocity = Vector3.zero;
         body.angularVelocity = Vector3.zero;
         body.position = startPosition;
@@ -177,7 +324,15 @@ public class KartController : MonoBehaviour
 
     void AnimateVisuals()
     {
-        smoothSteer = Mathf.Lerp(smoothSteer, steer, 1f - Mathf.Exp(-12f * Time.deltaTime));
+        float ease = 1f - Mathf.Exp(-12f * Time.deltaTime);
+        smoothSteer = Mathf.Lerp(smoothSteer, steer, ease);
+        smoothDrift = Mathf.Lerp(smoothDrift, driftDirection, ease);
+
+        // Drifting points the kart into the corner; the hop is a quick little arc.
+        hopTimeLeft = Mathf.Max(0f, hopTimeLeft - Time.deltaTime);
+        float hop = Mathf.Sin(hopTimeLeft / HopTime * Mathf.PI) * hopHeight;
+        visuals.localPosition = new Vector3(0f, hop, 0f);
+        visuals.localRotation = Quaternion.Euler(0f, smoothDrift * driftAngle, 0f);
 
         foreach (Transform wheel in steeringWheels)
         {
@@ -191,6 +346,8 @@ public class KartController : MonoBehaviour
             wheel.Rotate(roll, 0f, 0f, Space.Self);
         }
 
-        bean.localRotation = Quaternion.Euler((brake - gas) * 6f, 0f, -smoothSteer * beanLean);
+        float lean = Mathf.Clamp(smoothSteer + smoothDrift, -1.5f, 1.5f);
+        driver.localRotation = Quaternion.Euler((brake - gas) * 6f, 0f, -lean * driverLean);
+        handWheel.localRotation = Quaternion.Euler(0f, 0f, smoothSteer * handWheelTurn);
     }
 }
